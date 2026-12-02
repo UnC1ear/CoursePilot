@@ -1,0 +1,10 @@
+{
+  "name": "coursepilot",
+  "version": "1.0.0",
+  "type": "module",
+  "license": "GPL-3.0-or-later",
+  "description": "CoursePilot 课伴 - 网页测验智能提取与 AI 流式解答浏览器扩展",
+  "scripts": {
+    "test": "node --test tests/*.test.js"
+  }
+}
