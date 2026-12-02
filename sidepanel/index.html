@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>CoursePilot 课伴</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="app-header">
+      <div class="brand">
+        <img src="../icons/icon32.png" alt="CoursePilot" class="brand-logo" width="22" height="22">
+        <span class="brand-title">CoursePilot 课伴</span>
+      </div>
+      <span id="header-domain" class="domain-badge" title="当前标签页域名">未连接页面</span>
+    </header>
+
+    <nav class="tab-bar" role="tablist">
+      <button type="button" class="tab-btn active" data-tab="solve" role="tab" aria-selected="true">解题</button>
+      <button type="button" class="tab-btn" data-tab="settings" role="tab" aria-selected="false">设置</button>
+    </nav>
+
+    <main class="tab-panels">
+      <!-- ================= 解题 TAB ================= -->
+      <section id="tab-solve" class="tab-panel active">
+        <div class="control-strip">
+          <div class="field-compact">
+            <label for="solve-profile-select">模型配置</label>
+            <select id="solve-profile-select"></select>
+          </div>
+          <div class="field-compact">
+            <label for="solve-mode-select">回答风格</label>
+            <select id="solve-mode-select">
+              <option value="standard">标准解析</option>
+              <option value="concise">极简答案</option>
+            </select>
+          </div>
+          <div class="field-compact">
+            <label for="solve-vision-select">视觉输入</label>
+            <select id="solve-vision-select">
+              <option value="none">纯文本</option>
+              <option value="images">附带题目图</option>
+              <option value="screenshot">视口截图</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="no-key-callout" class="callout callout-warn hidden">
+          <div>
+            <strong>尚未配置 API Key</strong>
+            <p>请先在「设置」中填入 DeepSeek 或其他 OpenAI 兼容模型的 API Key。</p>
+          </div>
+          <button type="button" id="btn-jump-settings" class="btn btn-sm btn-primary">去配置</button>
+        </div>
+
+        <div id="vision-warn-callout" class="callout callout-info hidden">
+          <div>
+            <strong>当前模型未勾选“支持图片视觉”</strong>
+            <p>如遇到纯图片题，建议切换为支持视觉的模型配置，或关闭视觉输入。</p>
+          </div>
+        </div>
+
+        <div class="action-row">
+          <button type="button" id="btn-extract-solve" class="btn btn-primary btn-grow">
+            一键提取并解答
+          </button>
+          <button type="button" id="btn-start-picker" class="btn btn-secondary" title="在页面上点击框选题目区域">
+            框选区域
+          </button>
+          <button type="button" id="btn-extract-only" class="btn btn-ghost" title="仅提取题目文本到下方预览区">
+            仅提取
+          </button>
+        </div>
+
+        <details id="extracted-details" class="card collapsible">
+          <summary class="card-summary">
+            <span>提取内容预览与编辑</span>
+            <span id="extract-meta" class="meta-pill">0 字符</span>
+          </summary>
+          <div class="collapsible-body">
+            <div class="extract-badges">
+              <span id="matched-rule-badge" class="badge hidden"></span>
+              <span id="chunk-estimate-badge" class="badge hidden"></span>
+            </div>
+            <textarea
+              id="extracted-text"
+              class="code-textarea"
+              rows="6"
+              placeholder="点击“一键提取并解答”、“框选区域”，或在网页划词右键选择“CoursePilot：解析选中题目”..."
+            ></textarea>
+            <div id="attached-images-bar" class="images-bar hidden">
+              <div class="images-bar-head">
+                <span id="attached-images-count">已附带 0 张图片</span>
+                <button type="button" id="btn-clear-images" class="btn-link">清除图片</button>
+              </div>
+              <div id="attached-images-list" class="images-thumbs"></div>
+            </div>
+            <div class="extract-actions">
+              <button type="button" id="btn-solve-edited" class="btn btn-sm btn-primary">用当前内容解答</button>
+            </div>
+          </div>
+        </details>
+
+        <section class="answer-card card">
+          <div class="answer-toolbar">
+            <div class="answer-status">
+              <span id="stream-spinner" class="spinner hidden" aria-hidden="true"></span>
+              <span id="answer-status-text">等待提取题目</span>
+            </div>
+            <div class="answer-actions">
+              <button type="button" id="btn-stop-stream" class="btn btn-xs btn-danger hidden">停止</button>
+              <button type="button" id="btn-copy-answer" class="btn btn-xs btn-secondary" disabled>复制答案</button>
+              <button type="button" id="btn-clear-answer" class="btn btn-xs btn-ghost">清空</button>
+            </div>
+          </div>
+
+          <details id="reasoning-details" class="reasoning-box hidden">
+            <summary>思考过程（DeepSeek Reasoner）</summary>
+            <pre id="reasoning-output" class="reasoning-pre"></pre>
+          </details>
+
+          <div id="answer-output" class="markdown-body empty-state">
+            <p>提取页面题目后，AI 将在此流式输出清晰答案与简明解析。也可按 <kbd>Alt+Q</kbd> 快捷键，或划词右键「CoursePilot：解析选中题目」。</p>
+          </div>
+
+          <div id="followup-history" class="followup-list hidden"></div>
+        </section>
+
+        <form id="followup-form" class="followup-bar">
+          <input
+            type="text"
+            id="followup-input"
+            placeholder="对当前题目继续追问（如：第2题为什么选C？）"
+            autocomplete="off"
+          >
+          <button type="submit" id="btn-followup-send" class="btn btn-primary btn-sm" disabled>发送</button>
+        </form>
+      </section>
+
+      <!-- ================= 设置 TAB ================= -->
+      <section id="tab-settings" class="tab-panel">
+        <div class="card settings-section">
+          <div class="section-head">
+            <h3>AI API 配置管理</h3>
+            <button type="button" id="btn-add-profile" class="btn btn-xs btn-secondary">+ 新增配置</button>
+          </div>
+          <div id="profile-list" class="profile-pills"></div>
+
+          <form id="profile-form" class="form-stack">
+            <div class="field">
+              <label for="prof-name">配置名称</label>
+              <input type="text" id="prof-name" required placeholder="例如：DeepSeek Chat">
+            </div>
+            <div class="field">
+              <label for="prof-baseurl">Base URL <span class="hint">（DeepSeek 填 https://api.deepseek.com）</span></label>
+              <input type="url" id="prof-baseurl" required placeholder="https://api.deepseek.com">
+            </div>
+            <div class="field">
+              <label for="prof-apikey">API Key <span class="hint">（仅保存在本地浏览器）</span></label>
+              <div class="password-row">
+                <input type="password" id="prof-apikey" placeholder="sk-...">
+                <button type="button" id="btn-toggle-key-vis" class="btn btn-xs btn-ghost">显示</button>
+              </div>
+            </div>
+            <div class="field-row-2">
+              <div class="field">
+                <label for="prof-model">模型名称</label>
+                <input type="text" id="prof-model" required placeholder="deepseek-chat">
+              </div>
+              <div class="field">
+                <label for="prof-maxtokens">Max Tokens</label>
+                <input type="number" id="prof-maxtokens" min="128" max="65536" step="128" value="4096">
+              </div>
+            </div>
+            <div class="field-row-2">
+              <div class="field">
+                <label for="prof-temp">Temperature</label>
+                <input type="number" id="prof-temp" min="0" max="2" step="0.1" value="0.2">
+              </div>
+              <label class="checkbox-inline">
+                <input type="checkbox" id="prof-vision">
+                <span>支持图片视觉</span>
+              </label>
+            </div>
+            <div class="field">
+              <label for="custom-system-prompt">自定义系统提示词（留空则使用默认提示词）</label>
+              <textarea id="custom-system-prompt" rows="3" placeholder="可选：覆盖默认答题规则..."></textarea>
+            </div>
+
+            <div class="form-actions">
+              <button type="submit" class="btn btn-primary btn-sm">保存配置</button>
+              <button type="button" id="btn-test-conn" class="btn btn-secondary btn-sm">测试连通性</button>
+              <button type="button" id="btn-delete-profile" class="btn btn-danger btn-xs">删除</button>
+            </div>
+            <div id="test-conn-result" class="status-line hidden"></div>
+          </form>
+        </div>
+
+        <div class="card settings-section">
+          <div class="section-head">
+            <h3>自定义站点规则（可选）</h3>
+            <div class="inline-btns">
+              <button type="button" id="btn-export-rules" class="btn btn-xs btn-secondary">导出 JSON</button>
+              <button type="button" id="btn-import-rules" class="btn btn-xs btn-secondary">导入 JSON</button>
+              <input type="file" id="import-rules-file" accept=".json,application/json" class="hidden">
+            </div>
+          </div>
+          <p class="section-desc">默认已支持通用页面提取；若某网课平台结构特殊，可按域名指定题目容器 CSS 选择器。</p>
+
+          <div id="site-rules-list" class="rules-list"></div>
+
+          <form id="rule-form" class="form-stack rule-add-box">
+            <div class="field-row-between">
+              <label for="rule-domain">域名匹配（如 *.chaoxing.com）</label>
+              <button type="button" id="btn-fill-domain" class="btn-link">填入当前域名</button>
+            </div>
+            <input type="text" id="rule-domain" placeholder="example.com 或 *.example.com">
+            <div class="field">
+              <label for="rule-container">题目容器 CSS 选择器</label>
+              <input type="text" id="rule-container" placeholder="例如：.question-wrapper, #exam-main">
+            </div>
+            <div class="field">
+              <label for="rule-exclude">排除区域 CSS 选择器（可选）</label>
+              <input type="text" id="rule-exclude" placeholder="例如：.sidebar, .ad-banner">
+            </div>
+            <button type="submit" class="btn btn-secondary btn-sm">添加站点规则</button>
+          </form>
+        </div>
+
+        <div class="card settings-section">
+          <h3>高级设置</h3>
+          <div class="field">
+            <label for="setting-chunk-chars">长试卷自动分段字符阈值</label>
+            <input type="number" id="setting-chunk-chars" min="1000" max="50000" step="500" value="8000">
+          </div>
+          <button type="button" id="btn-save-advanced" class="btn btn-secondary btn-sm">保存高级设置</button>
+          <span id="advanced-save-msg" class="meta-hint"></span>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
