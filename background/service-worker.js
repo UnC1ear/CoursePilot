@@ -5,6 +5,7 @@ import {
 } from '../shared/storage.js';
 import { combineFrameExtractions } from '../shared/html-cleaner.js';
 import { streamChatCompletion, testApiConnection } from '../shared/ai-client.js';
+import { computePopupBounds } from '../shared/web-handoff.js';
 
 const CONTEXT_MENU_ID = 'coursepilot-ask-selection';
 
@@ -56,8 +57,18 @@ function isInjectableUrl(url) {
 }
 
 async function getActiveTab() {
-  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  return tab || null;
+  const normalFocused = await chrome.tabs.query({
+    active: true,
+    windowType: 'normal',
+    lastFocusedWindow: true
+  });
+  if (normalFocused[0]) return normalFocused[0];
+
+  const anyNormal = await chrome.tabs.query({ active: true, windowType: 'normal' });
+  if (anyNormal[0]) return anyNormal[0];
+
+  const [fallback] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  return fallback || null;
 }
 
 async function ensureContentScripts(tabId) {
@@ -290,6 +301,151 @@ async function handleCancelPicker(tabIdOverride) {
   return { ok: true };
 }
 
+async function handleCaptureScreenshotPng() {
+  const tab = await getActiveTab();
+  if (!tab?.id) {
+    return { ok: false, error: '未找到当前活动标签页' };
+  }
+  if (!isInjectableUrl(tab.url)) {
+    return { ok: false, error: '当前页面为浏览器内置页，无法截图' };
+  }
+  const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
+    format: 'png'
+  });
+  return {
+    ok: true,
+    dataUrl,
+    hostname: getHostnameFromUrl(tab.url),
+    tabTitle: tab.title || ''
+  };
+}
+
+async function openOrReusePopupWindow(urlObj) {
+  try {
+    const stored = await chrome.storage.session.get([STORAGE_KEYS.WEB_POPUP_WINDOW_ID]);
+    const savedId = stored?.[STORAGE_KEYS.WEB_POPUP_WINDOW_ID];
+    if (typeof savedId === 'number') {
+      try {
+        const win = await chrome.windows.get(savedId, { populate: true });
+        if (win && win.type === 'popup') {
+          const tab = win.tabs?.[0];
+          if (tab?.id) {
+            let tabOrigin = '';
+            try {
+              tabOrigin = new URL(tab.url || '').origin;
+            } catch {
+              tabOrigin = '';
+            }
+            if (tabOrigin !== urlObj.origin) {
+              await chrome.tabs.update(tab.id, { url: urlObj.href });
+            }
+          }
+          await chrome.windows.update(win.id, { focused: true });
+          return { ok: true, reused: true, mode: 'popup', windowId: win.id };
+        }
+      } catch {
+        // Saved popup window was closed; fall through
+      }
+    }
+  } catch {
+    // Ignore session storage errors
+  }
+
+  const matches = await chrome.tabs.query({ url: `${urlObj.origin}/*` });
+  for (const t of matches) {
+    if (t.windowId === undefined) continue;
+    try {
+      const win = await chrome.windows.get(t.windowId);
+      if (win?.type === 'popup') {
+        await chrome.tabs.update(t.id, { active: true });
+        await chrome.windows.update(win.id, { focused: true });
+        try {
+          await chrome.storage.session.set({ [STORAGE_KEYS.WEB_POPUP_WINDOW_ID]: win.id });
+        } catch {
+          // Ignore
+        }
+        return { ok: true, reused: true, mode: 'popup', windowId: win.id };
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  let hostWindow = null;
+  try {
+    const normalTab = await getActiveTab();
+    if (normalTab?.windowId !== undefined) {
+      hostWindow = await chrome.windows.get(normalTab.windowId);
+    }
+  } catch {
+    // Ignore
+  }
+  if (!hostWindow) {
+    try {
+      hostWindow = await chrome.windows.getLastFocused({ windowTypes: ['normal'] });
+    } catch {
+      hostWindow = {};
+    }
+  }
+
+  const bounds = computePopupBounds(hostWindow || {});
+  const created = await chrome.windows.create({
+    url: urlObj.href,
+    type: 'popup',
+    width: bounds.width,
+    height: bounds.height,
+    left: bounds.left,
+    top: bounds.top,
+    focused: true
+  });
+
+  if (created?.id !== undefined) {
+    try {
+      await chrome.storage.session.set({ [STORAGE_KEYS.WEB_POPUP_WINDOW_ID]: created.id });
+    } catch {
+      // Ignore
+    }
+  }
+
+  return { ok: true, reused: false, mode: 'popup', windowId: created?.id };
+}
+
+async function handleOpenOrFocusWebAi(message) {
+  let urlObj;
+  try {
+    urlObj = new URL(String(message?.url || '').trim());
+  } catch {
+    return { ok: false, error: '无效的网页版 AI 地址' };
+  }
+  if (urlObj.protocol !== 'http:' && urlObj.protocol !== 'https:') {
+    return { ok: false, error: '仅支持 http:// 或 https:// 协议的网址' };
+  }
+
+  const openMode = message?.openMode === 'tab' ? 'tab' : 'popup';
+  if (openMode === 'popup') {
+    return openOrReusePopupWindow(urlObj);
+  }
+
+  const currentTab = await getActiveTab();
+  const matches = await chrome.tabs.query({ url: `${urlObj.origin}/*` });
+  if (matches.length > 0) {
+    const preferred =
+      matches.find((t) => currentTab && t.windowId === currentTab.windowId) || matches[0];
+    await chrome.tabs.update(preferred.id, { active: true });
+    if (preferred.windowId !== undefined) {
+      try {
+        await chrome.windows.update(preferred.windowId, { focused: true });
+      } catch {
+        // Ignore window focus failure
+      }
+    }
+    return { ok: true, reused: true, mode: 'tab', tabId: preferred.id };
+  }
+
+  const created = await chrome.tabs.create({ url: urlObj.href, active: true });
+  return { ok: true, reused: false, mode: 'tab', tabId: created?.id };
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || !message.type) return false;
 
@@ -341,6 +497,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === MESSAGE_TYPES.TEST_API_CONNECTION) {
     testApiConnection(message.profile)
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (message.type === MESSAGE_TYPES.CAPTURE_SCREENSHOT_PNG) {
+    handleCaptureScreenshotPng()
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: `截图失败：${err?.message || String(err)}` }));
+    return true;
+  }
+
+  if (message.type === MESSAGE_TYPES.OPEN_OR_FOCUS_WEB_AI) {
+    handleOpenOrFocusWebAi(message)
       .then(sendResponse)
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;

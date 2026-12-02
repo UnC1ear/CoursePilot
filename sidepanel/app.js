@@ -1,7 +1,8 @@
 import {
   DEFAULT_SYSTEM_PROMPTS,
   MESSAGE_TYPES,
-  STORAGE_KEYS
+  STORAGE_KEYS,
+  WEB_PROVIDERS
 } from '../shared/constants.js';
 import {
   exportSiteRules,
@@ -14,6 +15,11 @@ import {
 import { splitIntoChunks } from '../shared/html-cleaner.js';
 import { buildChatMessages } from '../shared/ai-client.js';
 import { renderMarkdownSafe } from '../shared/markdown.js';
+import {
+  buildWebTextPayload,
+  normalizeWebUrl,
+  resolveWebProvider
+} from '../shared/web-handoff.js';
 
 const appState = {
   profiles: [],
@@ -22,6 +28,7 @@ const appState = {
   editingProfileId: '',
   activeHostname: '',
   attachedImages: [],
+  lastWebPayload: null,
   conversationHistory: [],
   followUpItems: [],
   lastAnswerRaw: '',
@@ -543,6 +550,181 @@ function renderSiteRules() {
   }
 }
 
+// ==================== Web Free Mode ====================
+
+function populateWebProviderSelects() {
+  for (const selectId of ['web-provider-select', 'setting-web-provider']) {
+    const select = el(selectId);
+    if (!select) continue;
+    select.textContent = '';
+    for (const p of WEB_PROVIDERS) {
+      const opt = document.createElement('option');
+      opt.value = p.id;
+      opt.textContent = p.name;
+      select.appendChild(opt);
+    }
+  }
+}
+
+function renderEngineMode() {
+  const isWeb = appState.settings.solveEngine !== 'api';
+  document.querySelectorAll('.engine-btn').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.engine === (isWeb ? 'web' : 'api'));
+  });
+  el('web-mode-panel').classList.toggle('hidden', !isWeb);
+  el('api-mode-panel').classList.toggle('hidden', isWeb);
+
+  const providerId = appState.settings.webProviderId || 'deepseek';
+  const openMode = appState.settings.webOpenMode === 'tab' ? 'tab' : 'popup';
+  el('web-provider-select').value = providerId;
+  el('web-mode-select').value = appState.settings.answerMode || 'standard';
+  el('web-custom-url-row').classList.toggle('hidden', providerId !== 'custom');
+  el('web-custom-url-input').value = appState.settings.customWebUrl || '';
+  el('btn-web-open-only').textContent = openMode === 'popup' ? '唤起右侧小窗' : '仅打开网页版';
+
+  el('setting-web-provider').value = providerId;
+  el('setting-web-open-mode').value = openMode;
+  el('setting-web-custom-row').classList.toggle('hidden', providerId !== 'custom');
+  el('setting-web-custom-url').value = appState.settings.customWebUrl || '';
+}
+
+function setWebStatus(text, tone = '') {
+  const box = el('web-status-text');
+  box.textContent = text;
+  box.className = `web-status-text${tone ? ` ${tone}` : ''}`;
+}
+
+function renderWebPreview() {
+  const imgEl = el('web-preview-img');
+  const txtEl = el('web-preview-text');
+  const retryBtn = el('btn-web-retry-copy');
+  const payload = appState.lastWebPayload;
+
+  if (!payload) {
+    imgEl.classList.add('hidden');
+    imgEl.removeAttribute('src');
+    txtEl.classList.add('hidden');
+    txtEl.textContent = '';
+    retryBtn.classList.add('hidden');
+    return;
+  }
+
+  retryBtn.classList.remove('hidden');
+  if (payload.kind === 'image') {
+    imgEl.src = payload.dataUrl;
+    imgEl.classList.remove('hidden');
+    txtEl.classList.add('hidden');
+    txtEl.textContent = '';
+  } else {
+    imgEl.classList.add('hidden');
+    imgEl.removeAttribute('src');
+    txtEl.textContent = payload.text;
+    txtEl.classList.remove('hidden');
+  }
+}
+
+async function copyPngToClipboard(dataUrl) {
+  const resp = await fetch(dataUrl);
+  const blob = await resp.blob();
+  await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+}
+
+async function openWebProviderTab() {
+  const provider = resolveWebProvider(appState.settings);
+  const openMode = appState.settings.webOpenMode === 'tab' ? 'tab' : 'popup';
+  const res = await sendBgMessage({
+    type: MESSAGE_TYPES.OPEN_OR_FOCUS_WEB_AI,
+    url: provider.url,
+    openMode
+  });
+  return { provider, res };
+}
+
+async function executeWebHandoff(payload) {
+  appState.lastWebPayload = payload;
+  renderWebPreview();
+
+  try {
+    if (payload.kind === 'image') {
+      await copyPngToClipboard(payload.dataUrl);
+    } else {
+      await navigator.clipboard.writeText(payload.text);
+    }
+  } catch {
+    setWebStatus(
+      '已捕获内容，但当前面板未获得焦点无法写入剪贴板。请点击下方「再次复制并跳转」。',
+      'warn'
+    );
+    return;
+  }
+
+  const { provider, res } = await openWebProviderTab();
+  if (!res?.ok) {
+    setWebStatus(`已复制到剪贴板，但打开网页失败：${res?.error || '未知错误'}`, 'warn');
+    return;
+  }
+
+  const kindLabel = payload.kind === 'image' ? '题目截图' : '题目文本与提示词';
+  const targetDesc =
+    res.mode === 'popup'
+      ? `唤起右侧 ${provider.name} 小窗`
+      : `${res.reused ? '切换到' : '打开了'} ${provider.name}`;
+  setWebStatus(
+    `✅ ${kindLabel}已复制到剪贴板并${targetDesc}，在输入框按 Ctrl+V 回车即可解答！`,
+    'ok'
+  );
+}
+
+async function handleWebScreenshot() {
+  setWebStatus('正在截取当前页面视口...', '');
+  try {
+    const res = await sendBgMessage({ type: MESSAGE_TYPES.CAPTURE_SCREENSHOT_PNG });
+    if (!res?.ok || !res.dataUrl) {
+      setWebStatus(res?.error || '视口截图失败', 'warn');
+      return;
+    }
+    await executeWebHandoff({ kind: 'image', dataUrl: res.dataUrl });
+  } catch (err) {
+    setWebStatus(`截图失败：${err.message}`, 'warn');
+  }
+}
+
+async function handleWebExtractText({ fallbackToScreenshot = false } = {}) {
+  setWebStatus('正在提取当前页面及封闭 Shadow DOM 题目...', '');
+  try {
+    const res = await sendBgMessage({
+      type: MESSAGE_TYPES.EXTRACT_PAGE,
+      visionMode: 'none'
+    });
+    if (!res?.ok) {
+      setWebStatus(res?.error || '提取失败', 'warn');
+      return;
+    }
+
+    const formatted = buildWebTextPayload({
+      quizText: res.text,
+      answerMode: appState.settings.answerMode,
+      customSystemPrompt: appState.settings.customSystemPrompt
+    });
+
+    if (!formatted) {
+      if (fallbackToScreenshot) {
+        await handleWebScreenshot();
+        return;
+      }
+      setWebStatus(
+        '未在页面识别到题目文字（可能是纯图片题），请点击「截图发往网页版」或「框选题目区域」。',
+        'warn'
+      );
+      return;
+    }
+
+    await executeWebHandoff({ kind: 'text', text: formatted });
+  } catch (err) {
+    setWebStatus(`提取出错：${err.message}`, 'warn');
+  }
+}
+
 async function consumePendingAction() {
   try {
     const data = await chrome.storage.session.get([STORAGE_KEYS.PENDING_ACTION]);
@@ -558,8 +740,21 @@ async function consumePendingAction() {
 async function handleIncomingAction(action) {
   if (!action || !action.type) return;
 
+  const isWeb = appState.settings?.solveEngine !== 'api';
+
   if (action.type === MESSAGE_TYPES.CONTEXT_MENU_ASK) {
     switchTab('solve');
+    if (isWeb) {
+      const formatted = buildWebTextPayload({
+        quizText: action.text || '',
+        answerMode: appState.settings.answerMode,
+        customSystemPrompt: appState.settings.customSystemPrompt
+      });
+      if (formatted) {
+        await executeWebHandoff({ kind: 'text', text: formatted });
+      }
+      return;
+    }
     el('extracted-text').value = action.text || '';
     appState.attachedImages = [];
     renderAttachedImages();
@@ -567,6 +762,19 @@ async function handleIncomingAction(action) {
     await solveQuizText(action.text, []);
   } else if (action.type === 'PICKER_DATA_READY') {
     switchTab('solve');
+    if (isWeb) {
+      const formatted = buildWebTextPayload({
+        quizText: action.text || '',
+        answerMode: appState.settings.answerMode,
+        customSystemPrompt: appState.settings.customSystemPrompt
+      });
+      if (formatted) {
+        await executeWebHandoff({ kind: 'text', text: formatted });
+      } else {
+        setWebStatus('框选区域未包含文字，建议改用「截图发往网页版」。', 'warn');
+      }
+      return;
+    }
     el('extracted-text').value = action.text || '';
     appState.attachedImages = Array.isArray(action.images) ? action.images : [];
     renderAttachedImages();
@@ -577,6 +785,10 @@ async function handleIncomingAction(action) {
     action.command === 'extract-and-solve'
   ) {
     switchTab('solve');
+    if (isWeb) {
+      await handleWebExtractText({ fallbackToScreenshot: true });
+      return;
+    }
     await handleExtract(true);
   }
 }
@@ -588,6 +800,8 @@ async function init() {
   appState.siteRules = loaded.siteRules;
   appState.editingProfileId = appState.settings.activeProfileId;
 
+  populateWebProviderSelects();
+  renderEngineMode();
   renderSolveProfileSelect();
   loadProfileIntoForm(appState.editingProfileId);
   renderSiteRules();
@@ -600,7 +814,101 @@ async function init() {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
   });
 
-  // Solve Tab bindings
+  // Engine switcher & Web Free Mode bindings
+  document.querySelectorAll('.engine-btn').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      appState.settings.solveEngine = btn.dataset.engine === 'api' ? 'api' : 'web';
+      await saveSettings(appState.settings);
+      renderEngineMode();
+    });
+  });
+
+  el('web-provider-select').addEventListener('change', async (e) => {
+    appState.settings.webProviderId = e.target.value;
+    await saveSettings(appState.settings);
+    renderEngineMode();
+  });
+
+  el('web-mode-select').addEventListener('change', async (e) => {
+    appState.settings.answerMode = e.target.value;
+    el('solve-mode-select').value = e.target.value;
+    await saveSettings(appState.settings);
+  });
+
+  el('web-custom-url-input').addEventListener('change', async (e) => {
+    appState.settings.customWebUrl = normalizeWebUrl(e.target.value) || e.target.value.trim();
+    await saveSettings(appState.settings);
+    renderEngineMode();
+  });
+
+  el('btn-web-screenshot').addEventListener('click', handleWebScreenshot);
+  el('btn-web-extract-text').addEventListener('click', () =>
+    handleWebExtractText({ fallbackToScreenshot: false })
+  );
+  el('btn-web-picker').addEventListener('click', async () => {
+    setWebStatus('请在网页中点击要提取的题目区域（按 Esc 取消）...', '');
+    await sendBgMessage({
+      type: MESSAGE_TYPES.START_PICKER,
+      visionMode: 'none'
+    });
+  });
+  el('btn-web-retry-copy').addEventListener('click', () => {
+    if (appState.lastWebPayload) {
+      executeWebHandoff(appState.lastWebPayload);
+    }
+  });
+  el('btn-web-open-only').addEventListener('click', async () => {
+    const { provider, res } = await openWebProviderTab();
+    if (!res?.ok) {
+      setWebStatus(`打开网页失败：${res?.error || '未知错误'}`, 'warn');
+    } else {
+      const targetDesc =
+        res.mode === 'popup'
+          ? `唤起右侧 ${provider.name} 小窗`
+          : `${res.reused ? '切换到' : '打开了'} ${provider.name}`;
+      setWebStatus(`已${targetDesc}。`, 'ok');
+    }
+  });
+
+  el('btn-api-send-web').addEventListener('click', async () => {
+    const formatted = buildWebTextPayload({
+      quizText: el('extracted-text').value,
+      answerMode: appState.settings.answerMode,
+      customSystemPrompt: appState.settings.customSystemPrompt
+    });
+    if (!formatted) return;
+    appState.settings.solveEngine = 'web';
+    await saveSettings(appState.settings);
+    renderEngineMode();
+    await executeWebHandoff({ kind: 'text', text: formatted });
+  });
+
+  // Settings Tab -> Web Free Mode bindings
+  el('setting-web-provider').addEventListener('change', (e) => {
+    el('setting-web-custom-row').classList.toggle('hidden', e.target.value !== 'custom');
+  });
+
+  el('btn-save-web-settings').addEventListener('click', async () => {
+    const providerId = el('setting-web-provider').value;
+    const openMode = el('setting-web-open-mode').value === 'tab' ? 'tab' : 'popup';
+    const rawCustom = el('setting-web-custom-url').value.trim();
+    const normalized = rawCustom ? normalizeWebUrl(rawCustom) : '';
+    if (providerId === 'custom' && rawCustom && !normalized) {
+      el('web-save-msg').textContent = '请输入有效的 http/https 网址';
+      return;
+    }
+    appState.settings.webProviderId = providerId;
+    appState.settings.webOpenMode = openMode;
+    appState.settings.customWebUrl = normalized || rawCustom;
+    await saveSettings(appState.settings);
+    renderEngineMode();
+    el('web-save-msg').textContent = '已保存';
+    setTimeout(() => {
+      el('web-save-msg').textContent = '';
+    }, 1500);
+  });
+
+  // Solve Tab (API mode) bindings
   el('solve-profile-select').addEventListener('change', async (e) => {
     appState.settings.activeProfileId = e.target.value;
     await saveSettings(appState.settings);
@@ -609,6 +917,7 @@ async function init() {
 
   el('solve-mode-select').addEventListener('change', async (e) => {
     appState.settings.answerMode = e.target.value;
+    el('web-mode-select').value = e.target.value;
     await saveSettings(appState.settings);
   });
 
