@@ -24,7 +24,67 @@
     <main class="tab-panels">
       <!-- ================= 解题 TAB ================= -->
       <section id="tab-solve" class="tab-panel active">
-        <div class="control-strip">
+        <div class="engine-switch" role="group" aria-label="解答模式切换">
+          <button type="button" class="engine-btn active" data-engine="web">网页免费版</button>
+          <button type="button" class="engine-btn" data-engine="api">API 直出</button>
+        </div>
+
+        <!-- 网页免费版模式 -->
+        <div id="web-mode-panel" class="mode-panel">
+          <div class="control-strip-2">
+            <div class="field-compact">
+              <label for="web-provider-select">目标 AI 网页</label>
+              <select id="web-provider-select"></select>
+            </div>
+            <div class="field-compact">
+              <label for="web-mode-select">回答风格</label>
+              <select id="web-mode-select">
+                <option value="standard">标准解析</option>
+                <option value="concise">极简答案</option>
+              </select>
+            </div>
+          </div>
+
+          <div id="web-custom-url-row" class="field hidden">
+            <label for="web-custom-url-input">自定义 AI 网页地址</label>
+            <input type="url" id="web-custom-url-input" placeholder="https://chat.deepseek.com/">
+          </div>
+
+          <div class="action-grid-2">
+            <button type="button" id="btn-web-extract-text" class="btn btn-primary" title="提取当前页题目文字并复制到剪贴板">
+              提取题目发往网页版
+            </button>
+            <button type="button" id="btn-web-screenshot" class="btn btn-secondary" title="截取当前视口 PNG 并复制到剪贴板">
+              截图发往网页版
+            </button>
+          </div>
+
+          <div class="action-row">
+            <button type="button" id="btn-web-picker" class="btn btn-ghost btn-grow" title="在页面上点击框选题目区域并复制">
+              框选题目区域发往网页版
+            </button>
+          </div>
+
+          <div id="web-handoff-card" class="card web-handoff-card">
+            <div id="web-status-text" class="web-status-text">
+              支持两种免费方式：点击“提取题目发往网页版”（自动抓取页面与封闭 Shadow DOM 题干），或“截图发往网页版”（适合图表/图片题）；内容会自动复制并在右侧并排弹出 DeepSeek 小窗（不切标签页），按 <kbd>Ctrl+V</kbd> 回车即可解答。
+            </div>
+            <img id="web-preview-img" class="web-preview-img hidden" alt="已截取的题目预览">
+            <pre id="web-preview-text" class="web-preview-text hidden"></pre>
+            <div class="web-handoff-actions">
+              <button type="button" id="btn-web-retry-copy" class="btn btn-sm btn-primary hidden">
+                再次复制并跳转
+              </button>
+              <button type="button" id="btn-web-open-only" class="btn btn-sm btn-secondary">
+                唤起右侧小窗
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- API 侧边栏直出模式 -->
+        <div id="api-mode-panel" class="mode-panel hidden">
+          <div class="control-strip">
           <div class="field-compact">
             <label for="solve-profile-select">模型配置</label>
             <select id="solve-profile-select"></select>
@@ -97,6 +157,7 @@
               <div id="attached-images-list" class="images-thumbs"></div>
             </div>
             <div class="extract-actions">
+              <button type="button" id="btn-api-send-web" class="btn btn-sm btn-secondary">发往网页版</button>
               <button type="button" id="btn-solve-edited" class="btn btn-sm btn-primary">用当前内容解答</button>
             </div>
           </div>
@@ -136,10 +197,38 @@
           >
           <button type="submit" id="btn-followup-send" class="btn btn-primary btn-sm" disabled>发送</button>
         </form>
+        </div>
       </section>
 
       <!-- ================= 设置 TAB ================= -->
       <section id="tab-settings" class="tab-panel">
+        <div class="card settings-section">
+          <div class="section-head">
+            <h3>网页免费版设置</h3>
+          </div>
+          <div class="form-stack">
+            <div class="field">
+              <label for="setting-web-provider">默认目标网页</label>
+              <select id="setting-web-provider"></select>
+            </div>
+            <div class="field">
+              <label for="setting-web-open-mode">打开方式</label>
+              <select id="setting-web-open-mode">
+                <option value="popup">右侧并排独立小窗（推荐，不切标签页）</option>
+                <option value="tab">浏览器标签页</option>
+              </select>
+            </div>
+            <div id="setting-web-custom-row" class="field hidden">
+              <label for="setting-web-custom-url">自定义 AI 网页地址</label>
+              <input type="url" id="setting-web-custom-url" placeholder="https://chat.deepseek.com/">
+            </div>
+            <div class="form-actions">
+              <button type="button" id="btn-save-web-settings" class="btn btn-secondary btn-sm">保存网页版设置</button>
+              <span id="web-save-msg" class="meta-hint"></span>
+            </div>
+          </div>
+        </div>
+
         <div class="card settings-section">
           <div class="section-head">
             <h3>AI API 配置管理</h3>

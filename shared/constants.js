@@ -11,8 +11,19 @@ export const MESSAGE_TYPES = Object.freeze({
   AI_STREAM_DONE: 'AI_STREAM_DONE',
   AI_STREAM_ERROR: 'AI_STREAM_ERROR',
   TEST_API_CONNECTION: 'TEST_API_CONNECTION',
-  GET_ACTIVE_TAB_INFO: 'GET_ACTIVE_TAB_INFO'
+  GET_ACTIVE_TAB_INFO: 'GET_ACTIVE_TAB_INFO',
+  CAPTURE_SCREENSHOT_PNG: 'CAPTURE_SCREENSHOT_PNG',
+  OPEN_OR_FOCUS_WEB_AI: 'OPEN_OR_FOCUS_WEB_AI'
 });
+
+export const WEB_PROVIDERS = Object.freeze([
+  { id: 'deepseek', name: 'DeepSeek 网页版', url: 'https://chat.deepseek.com/' },
+  { id: 'kimi', name: 'Kimi', url: 'https://kimi.moonshot.cn/' },
+  { id: 'doubao', name: '豆包', url: 'https://www.doubao.com/chat/' },
+  { id: 'chatgpt', name: 'ChatGPT', url: 'https://chatgpt.com/' },
+  { id: 'gemini', name: 'Gemini', url: 'https://gemini.google.com/app' },
+  { id: 'custom', name: '自定义网址', url: '' }
+]);
 
 export const DEFAULT_PROFILES = [
   {
@@ -66,6 +77,10 @@ export const DEFAULT_SYSTEM_PROMPTS = Object.freeze({
 });
 
 export const DEFAULT_SETTINGS = Object.freeze({
+  solveEngine: 'web',
+  webProviderId: 'deepseek',
+  webOpenMode: 'popup',
+  customWebUrl: '',
   activeProfileId: 'deepseek-chat',
   answerMode: 'standard',
   customSystemPrompt: '',
@@ -79,5 +94,6 @@ export const STORAGE_KEYS = Object.freeze({
   PROFILES: 'cp_profiles',
   SETTINGS: 'cp_settings',
   SITE_RULES: 'cp_site_rules',
-  PENDING_ACTION: 'cp_pending_action'
+  PENDING_ACTION: 'cp_pending_action',
+  WEB_POPUP_WINDOW_ID: 'cp_web_popup_window_id'
 });
