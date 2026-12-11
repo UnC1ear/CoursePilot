@@ -34,3 +34,16 @@ test('renderMarkdownSafe neutralizes XSS payloads and renders markdown', () => {
   assert.ok(html.includes('<a href="https://example.com" target="_blank" rel="noopener noreferrer">good</a>'));
   assert.ok(html.includes('<pre><code class="language-js">const x = 1 &lt; 2;</code></pre>'));
 });
+
+test('renderMarkdownSafe does not inject emphasis or code tags inside href attributes', () => {
+  const boldCrossing = renderMarkdownSafe('[a](https://x.com/**)b**');
+  assert.equal(boldCrossing.includes('href="https://x.com/<strong>'), false);
+  assert.ok(boldCrossing.includes('href="https://x.com/**"'));
+
+  const italicInUrl = renderMarkdownSafe('[a](https://x.com/*y*)');
+  assert.equal(italicInUrl.includes('<em>'), false);
+  assert.ok(italicInUrl.includes('href="https://x.com/*y*"'));
+
+  const codeInUrl = renderMarkdownSafe('[a](https://a.com/`x"`)');
+  assert.equal(codeInUrl.includes('href="https://a.com/<code>'), false);
+});

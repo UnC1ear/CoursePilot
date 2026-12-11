@@ -1,3 +1,5 @@
+import { validateApiEndpoint } from './security.js';
+
 /**
  * Normalize an OpenAI-compatible base URL into a chat completions endpoint.
  * Handles:
@@ -210,6 +212,10 @@ export async function streamChatCompletion({ profile, messages, signal, onDelta 
   if (!endpoint) {
     throw new Error('请先配置有效的 Base URL');
   }
+  const endpointCheck = validateApiEndpoint(endpoint);
+  if (!endpointCheck.ok) {
+    throw new Error(endpointCheck.error);
+  }
   const apiKey = String(profile?.apiKey || '').trim();
   if (!apiKey) {
     throw new Error('请先在“设置”中填写 API Key');
@@ -276,6 +282,10 @@ export async function testApiConnection(profile) {
 
   if (!endpoint || !apiKey || !model) {
     return { ok: false, error: 'Base URL、API Key 和模型名称均不能为空' };
+  }
+  const endpointCheck = validateApiEndpoint(endpoint);
+  if (!endpointCheck.ok) {
+    return { ok: false, error: endpointCheck.error };
   }
 
   const startedAt = Date.now();

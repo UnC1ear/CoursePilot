@@ -95,5 +95,6 @@ export const STORAGE_KEYS = Object.freeze({
   SETTINGS: 'cp_settings',
   SITE_RULES: 'cp_site_rules',
   PENDING_ACTION: 'cp_pending_action',
-  WEB_POPUP_WINDOW_ID: 'cp_web_popup_window_id'
+  WEB_POPUP_WINDOW_ID: 'cp_web_popup_window_id',
+  PICKER_TAB_ID: 'cp_picker_tab_id'
 });

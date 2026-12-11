@@ -6,10 +6,35 @@ import {
 import { combineFrameExtractions } from '../shared/html-cleaner.js';
 import { streamChatCompletion, testApiConnection } from '../shared/ai-client.js';
 import { computePopupBounds } from '../shared/web-handoff.js';
+import {
+  isAuthorizedRuntimeMessage,
+  isSafePublicImageUrl,
+  isSidepanelSender
+} from '../shared/security.js';
 
 const CONTEXT_MENU_ID = 'coursepilot-ask-selection';
+const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+const CONTENT_ALLOWED_MESSAGES = new Set([
+  MESSAGE_TYPES.PICKER_SELECTED,
+  MESSAGE_TYPES.CANCEL_PICKER
+]);
+
+function getSidepanelPrefix() {
+  return chrome.runtime.getURL('sidepanel/');
+}
+
+function enforceStorageAccessLevel() {
+  try {
+    chrome.storage?.local?.setAccessLevel?.({ accessLevel: 'TRUSTED_CONTEXTS' })?.catch?.(() => {});
+  } catch {
+    // Ignore if unavailable
+  }
+}
+
+enforceStorageAccessLevel();
 
 function initBehaviorAndMenus() {
+  enforceStorageAccessLevel();
   try {
     chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }).catch(() => {});
   } catch {
@@ -111,41 +136,102 @@ async function arrayBufferToBase64(buffer) {
   return btoa(binary);
 }
 
-async function resolveImagesToDataUrls(rawImages) {
-  if (!Array.isArray(rawImages) || rawImages.length === 0) return [];
-  const resolved = [];
-
-  for (const item of rawImages) {
-    if (resolved.length >= 5) break;
-    if (typeof item === 'string' && item.startsWith('data:image/')) {
-      resolved.push(item);
-      continue;
-    }
-    const url = typeof item === 'string' ? item : item?.url;
-    if (!url || !/^https?:/i.test(url)) continue;
-
+async function readResponseBytesWithLimit(resp, maxBytes) {
+  const contentLength = Number(resp.headers.get('content-length'));
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 8000);
-      let resp;
-      try {
-        resp = await fetch(url, { signal: controller.signal });
-      } finally {
-        clearTimeout(timer);
-      }
-      if (!resp.ok) continue;
-      const contentType = resp.headers.get('content-type') || 'image/jpeg';
-      if (!contentType.startsWith('image/')) continue;
-      const buf = await resp.arrayBuffer();
-      if (buf.byteLength > 4 * 1024 * 1024) continue;
-      const b64 = await arrayBufferToBase64(buf);
-      resolved.push(`data:${contentType.split(';')[0]};base64,${b64}`);
+      await resp.body?.cancel?.();
     } catch {
-      // Skip unreachable images
+      // Ignore
     }
+    return null;
   }
 
-  return resolved;
+  if (resp.body && typeof resp.body.getReader === 'function') {
+    const reader = resp.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return null;
+        }
+        chunks.push(value);
+      }
+    } catch {
+      return null;
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return merged.buffer;
+  }
+
+  const buf = await resp.arrayBuffer();
+  return buf.byteLength <= maxBytes ? buf : null;
+}
+
+async function resolveSingleImage(item) {
+  if (typeof item === 'string' && item.startsWith('data:image/')) {
+    return item.length <= Math.ceil(MAX_IMAGE_BYTES * 1.4) ? item : null;
+  }
+  const url = typeof item === 'string' ? item : item?.url;
+  if (!url || !isSafePublicImageUrl(url)) return null;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  let resp;
+  try {
+    resp = await fetch(url, { signal: controller.signal });
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (!resp.ok) return null;
+  // Re-check final URL after any HTTP redirect to block redirect-based SSRF
+  if (resp.url && !isSafePublicImageUrl(resp.url)) {
+    try {
+      await resp.body?.cancel?.();
+    } catch {
+      // Ignore
+    }
+    return null;
+  }
+
+  const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+  if (!contentType.startsWith('image/')) {
+    try {
+      await resp.body?.cancel?.();
+    } catch {
+      // Ignore
+    }
+    return null;
+  }
+
+  const buf = await readResponseBytesWithLimit(resp, MAX_IMAGE_BYTES);
+  if (!buf) return null;
+
+  const b64 = await arrayBufferToBase64(buf);
+  return `data:${contentType.split(';')[0]};base64,${b64}`;
+}
+
+async function resolveImagesToDataUrls(rawImages) {
+  if (!Array.isArray(rawImages) || rawImages.length === 0) return [];
+  const candidates = rawImages.slice(0, 5);
+  const settled = await Promise.allSettled(candidates.map((item) => resolveSingleImage(item)));
+  return settled
+    .filter((r) => r.status === 'fulfilled' && typeof r.value === 'string' && r.value.length > 0)
+    .map((r) => r.value);
 }
 
 async function setPendingAction(action) {
@@ -182,22 +268,31 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   });
 });
 
-chrome.commands.onCommand.addListener(async (command) => {
-  const tab = await getActiveTab();
-  if (!tab?.id) return;
+chrome.commands.onCommand.addListener(async (command, tab) => {
+  if (command !== 'extract-and-solve') return;
 
-  if (command === 'extract-and-solve') {
+  // Open sidePanel synchronously before any await when tab is provided so user gesture is preserved
+  if (tab?.id) {
     try {
-      await chrome.sidePanel.open({ tabId: tab.id });
+      chrome.sidePanel.open({ tabId: tab.id }).catch(() => {});
     } catch {
       // Ignore
     }
-    await setPendingAction({
-      type: MESSAGE_TYPES.COMMAND_EVENT,
-      command: 'extract-and-solve',
-      timestamp: Date.now()
-    });
+  } else {
+    const activeTab = await getActiveTab();
+    if (!activeTab?.id) return;
+    try {
+      await chrome.sidePanel.open({ tabId: activeTab.id });
+    } catch {
+      // Ignore
+    }
   }
+
+  await setPendingAction({
+    type: MESSAGE_TYPES.COMMAND_EVENT,
+    command: 'extract-and-solve',
+    timestamp: Date.now()
+  });
 });
 
 async function handleGetActiveTabInfo() {
@@ -279,6 +374,11 @@ async function handleStartPicker(message) {
   }
   await ensureContentScripts(tab.id);
   const includeImages = message?.visionMode === 'images';
+  try {
+    await chrome.storage.session.set({ [STORAGE_KEYS.PICKER_TAB_ID]: tab.id });
+  } catch {
+    // Ignore session storage errors
+  }
   await chrome.scripting.executeScript({
     target: { tabId: tab.id, allFrames: true },
     func: (opts) => window.__COURSE_PILOT__?.startPicker?.(opts),
@@ -288,6 +388,11 @@ async function handleStartPicker(message) {
 }
 
 async function handleCancelPicker(tabIdOverride) {
+  try {
+    await chrome.storage.session.remove([STORAGE_KEYS.PICKER_TAB_ID]);
+  } catch {
+    // Ignore
+  }
   const tabId = tabIdOverride || (await getActiveTab())?.id;
   if (!tabId) return { ok: true };
   try {
@@ -449,6 +554,18 @@ async function handleOpenOrFocusWebAi(message) {
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || !message.type) return false;
 
+  if (
+    !isAuthorizedRuntimeMessage(
+      sender,
+      message.type,
+      chrome.runtime.id,
+      getSidepanelPrefix(),
+      CONTENT_ALLOWED_MESSAGES
+    )
+  ) {
+    return false;
+  }
+
   if (message.type === MESSAGE_TYPES.GET_ACTIVE_TAB_INFO) {
     handleGetActiveTabInfo()
       .then(sendResponse)
@@ -479,9 +596,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === MESSAGE_TYPES.PICKER_SELECTED) {
     (async () => {
-      if (sender?.tab?.id) {
-        await handleCancelPicker(sender.tab.id);
+      const senderTabId = sender?.tab?.id;
+      let expectedTabId = null;
+      try {
+        const stored = await chrome.storage.session.get([STORAGE_KEYS.PICKER_TAB_ID]);
+        expectedTabId = stored?.[STORAGE_KEYS.PICKER_TAB_ID] ?? null;
+      } catch {
+        expectedTabId = null;
       }
+
+      if (!senderTabId || senderTabId !== expectedTabId) {
+        sendResponse({ ok: false, error: '未处于框选状态' });
+        return;
+      }
+
+      await handleCancelPicker(senderTabId);
       const images = await resolveImagesToDataUrls(message.payload?.images || []);
       await setPendingAction({
         type: 'PICKER_DATA_READY',
@@ -521,6 +650,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== 'ai-stream') return;
+  if (!isSidepanelSender(port.sender, chrome.runtime.id, getSidepanelPrefix())) {
+    port.disconnect();
+    return;
+  }
 
   let activeController = null;
   let disconnected = false;
@@ -562,8 +695,17 @@ chrome.runtime.onConnect.addListener((port) => {
       const requestId = msg.requestId;
 
       try {
+        const state = await loadState();
+        const profile =
+          state.profiles.find((p) => p.id === msg.profileId) ||
+          state.profiles.find((p) => p.id === state.settings?.activeProfileId) ||
+          state.profiles[0];
+        if (!profile) {
+          throw new Error('未找到可用的 AI 模型配置');
+        }
+
         const result = await streamChatCompletion({
-          profile: msg.profile,
+          profile,
           messages: msg.messages,
           signal: controller.signal,
           onDelta: (delta) => {

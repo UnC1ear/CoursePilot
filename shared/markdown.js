@@ -20,9 +20,17 @@ function formatInline(escapedLine) {
     return token;
   });
 
-  // Safe markdown links: allow only http:// and https://
+  // Safe markdown links: allow only http:// and https://; store as placeholder so
+  // emphasis patterns cannot corrupt href attributes.
+  const linkPlaceholders = [];
   text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => {
-    return `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+    // Reject any code placeholder embedded inside a URL
+    if (url.includes('\u0000')) {
+      return `[${label}](${url})`;
+    }
+    const token = `\u0000LINK${linkPlaceholders.length}\u0000`;
+    linkPlaceholders.push(`<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`);
+    return token;
   });
 
   // Bold (**text** or __text__)
@@ -32,6 +40,7 @@ function formatInline(escapedLine) {
   // Italic (*text*)
   text = text.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
 
+  text = text.replace(/\u0000LINK(\d+)\u0000/g, (_, idx) => linkPlaceholders[Number(idx)] || '');
   return text.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codePlaceholders[Number(idx)] || '');
 }
 

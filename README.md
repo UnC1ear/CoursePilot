@@ -104,10 +104,10 @@ CoursePilot/
 └── package.json
 ```
 
-运行核心逻辑单元测试（需要 Node.js 20+ / 24）：
+运行核心逻辑单元测试（需要 Node.js 20+）：
 
 ```bash
-node --test tests/*.test.js
+node --test
 ```
 
 ---

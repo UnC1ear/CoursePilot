@@ -5,7 +5,9 @@ import {
   buildChatRequestBody,
   createSseParser,
   isReasonerModel,
-  normalizeChatEndpoint
+  normalizeChatEndpoint,
+  streamChatCompletion,
+  testApiConnection
 } from '../shared/ai-client.js';
 
 test('normalizeChatEndpoint handles bare, /v1, /openai, and full endpoints', () => {
@@ -97,4 +99,33 @@ test('createSseParser handles split lines, CRLF, reasoning_content, and [DONE]',
     { type: 'delta', content: '**答案：A**', reasoningContent: '', finishReason: null },
     { type: 'done' }
   ]);
+});
+
+test('buildChatRequestBody preserves temperature 0 and API calls reject plaintext remote http', async () => {
+  const zeroTempBody = buildChatRequestBody(
+    { model: 'deepseek-chat', temperature: 0, maxTokens: 1024 },
+    [{ role: 'user', content: 'hi' }]
+  );
+  assert.equal(zeroTempBody.temperature, 0);
+
+  const testRes = await testApiConnection({
+    baseUrl: 'http://api.deepseek.com',
+    apiKey: 'sk-test',
+    model: 'deepseek-chat'
+  });
+  assert.equal(testRes.ok, false);
+  assert.match(testRes.error, /https:\/\//);
+
+  await assert.rejects(
+    () =>
+      streamChatCompletion({
+        profile: {
+          baseUrl: 'http://api.deepseek.com',
+          apiKey: 'sk-test',
+          model: 'deepseek-chat'
+        },
+        messages: [{ role: 'user', content: 'hi' }]
+      }),
+    /https:\/\//
+  );
 });

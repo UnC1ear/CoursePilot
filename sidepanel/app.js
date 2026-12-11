@@ -20,6 +20,7 @@ import {
   normalizeWebUrl,
   resolveWebProvider
 } from '../shared/web-handoff.js';
+import { isPendingActionFresh } from '../shared/security.js';
 
 const appState = {
   profiles: [],
@@ -35,8 +36,12 @@ const appState = {
   lastReasoningRaw: '',
   isStreaming: false,
   abortRequested: false,
+  solveSessionId: 0,
   activePort: null,
-  activeRequestResolver: null
+  activeRequestResolver: null,
+  answerRenderRaf: 0,
+  followUpRenderRaf: 0,
+  handledActionKeys: new Set()
 };
 
 const el = (id) => document.getElementById(id);
@@ -169,6 +174,10 @@ function setStreamingUi(streaming, statusText) {
 }
 
 function renderAnswerOutput() {
+  if (appState.answerRenderRaf) {
+    cancelAnimationFrame(appState.answerRenderRaf);
+    appState.answerRenderRaf = 0;
+  }
   const out = el('answer-output');
   if (!appState.lastAnswerRaw) {
     out.className = 'markdown-body empty-state';
@@ -191,7 +200,19 @@ function renderAnswerOutput() {
   }
 }
 
+function scheduleRenderAnswerOutput() {
+  if (appState.answerRenderRaf) return;
+  appState.answerRenderRaf = requestAnimationFrame(() => {
+    appState.answerRenderRaf = 0;
+    renderAnswerOutput();
+  });
+}
+
 function renderFollowUpHistory() {
+  if (appState.followUpRenderRaf) {
+    cancelAnimationFrame(appState.followUpRenderRaf);
+    appState.followUpRenderRaf = 0;
+  }
   const container = el('followup-history');
   container.textContent = '';
   if (!appState.followUpItems.length) {
@@ -212,6 +233,14 @@ function renderFollowUpHistory() {
     div.appendChild(body);
     container.appendChild(div);
   }
+}
+
+function scheduleRenderFollowUpHistory() {
+  if (appState.followUpRenderRaf) return;
+  appState.followUpRenderRaf = requestAnimationFrame(() => {
+    appState.followUpRenderRaf = 0;
+    renderFollowUpHistory();
+  });
 }
 
 function runSingleStreamRequest(profile, messages, onDelta) {
@@ -280,7 +309,7 @@ function runSingleStreamRequest(profile, messages, onDelta) {
     port.postMessage({
       type: MESSAGE_TYPES.AI_STREAM_START,
       requestId,
-      profile,
+      profileId: profile.id,
       messages
     });
   });
@@ -316,7 +345,13 @@ async function solveQuizText(text, images = []) {
     return;
   }
 
-  const chunks = cleanText ? splitIntoChunks(cleanText, appState.settings.chunkMaxChars) : ['请根据图片解答题目。'];
+  if (appState.isStreaming) {
+    stopStreaming();
+  }
+  const sessionId = ++appState.solveSessionId;
+
+  const maxChars = appState.settings.chunkMaxChars || 8000;
+  const chunks = cleanText ? splitIntoChunks(cleanText, maxChars) : ['请根据图片解答题目。'];
   const systemPrompt = getEffectiveSystemPrompt();
 
   appState.abortRequested = false;
@@ -329,7 +364,7 @@ async function solveQuizText(text, images = []) {
 
   try {
     for (let i = 0; i < chunks.length; i++) {
-      if (appState.abortRequested) break;
+      if (appState.abortRequested || sessionId !== appState.solveSessionId) break;
 
       const label = chunks.length > 1 ? `正在解答（分段 ${i + 1}/${chunks.length}）...` : '正在思考并生成答案...';
       setStreamingUi(true, label);
@@ -348,31 +383,57 @@ async function solveQuizText(text, images = []) {
       });
 
       const res = await runSingleStreamRequest(profile, messages, (delta) => {
+        if (sessionId !== appState.solveSessionId) return;
         if (delta.reasoningContent) {
           appState.lastReasoningRaw += delta.reasoningContent;
         }
         if (delta.content) {
           appState.lastAnswerRaw += delta.content;
         }
-        renderAnswerOutput();
+        scheduleRenderAnswerOutput();
       });
 
+      if (sessionId !== appState.solveSessionId) return;
+      renderAnswerOutput();
       if (res.aborted) break;
     }
 
-    // Store sanitized history for follow-ups
+    if (sessionId !== appState.solveSessionId) return;
+
+    // Store bounded sanitized history for follow-ups (preserving images when present)
+    const historyText =
+      cleanText.length > maxChars
+        ? `${cleanText.slice(0, maxChars)}\n\n[... 已截断，原题目共 ${cleanText.length} 字符]`
+        : cleanText || '请根据图片解答题目。';
+    const validImages = Array.isArray(images)
+      ? images.filter((u) => typeof u === 'string' && u.length > 0)
+      : [];
+    const userHistoryContent =
+      validImages.length > 0
+        ? [
+            { type: 'text', text: historyText },
+            ...validImages.map((url) => ({ type: 'image_url', image_url: { url } }))
+          ]
+        : historyText;
+
     appState.conversationHistory = [
-      { role: 'user', content: cleanText || '请根据图片解答题目。' },
+      { role: 'user', content: userHistoryContent },
       { role: 'assistant', content: appState.lastAnswerRaw }
     ];
 
+    renderAnswerOutput();
     setStreamingUi(false, appState.abortRequested ? '已停止生成' : '解答完成');
   } catch (err) {
+    if (sessionId !== appState.solveSessionId) return;
+    renderAnswerOutput();
     setStreamingUi(false, `请求失败：${err.message}`);
   }
 }
 
 async function handleExtract(autoSolve) {
+  if (appState.isStreaming) {
+    stopStreaming();
+  }
   setStreamingUi(true, '正在从当前页面及 iframe 提取题目...');
   try {
     const res = await sendBgMessage({
@@ -430,18 +491,23 @@ async function handleFollowUpSubmit(e) {
   });
 
   appState.abortRequested = false;
+  const sessionId = ++appState.solveSessionId;
   setStreamingUi(true, '正在回答追问...');
   try {
     const res = await runSingleStreamRequest(profile, messages, (delta) => {
+      if (sessionId !== appState.solveSessionId) return;
       if (delta.content) {
         assistantItem.content += delta.content;
-        renderFollowUpHistory();
+        scheduleRenderFollowUpHistory();
       }
     });
+    if (sessionId !== appState.solveSessionId) return;
+    renderFollowUpHistory();
     appState.conversationHistory.push({ role: 'user', content: question });
     appState.conversationHistory.push({ role: 'assistant', content: assistantItem.content });
     setStreamingUi(false, res.aborted ? '已停止追问' : '追问解答完成');
   } catch (err) {
+    if (sessionId !== appState.solveSessionId) return;
     assistantItem.content = `请求失败：${err.message}`;
     renderFollowUpHistory();
     setStreamingUi(false, `追问失败：${err.message}`);
@@ -481,14 +547,21 @@ function loadProfileIntoForm(profileId) {
 }
 
 function readProfileFromForm() {
+  const rawMaxTokens = el('prof-maxtokens').value.trim();
+  const parsedMaxTokens = Number(rawMaxTokens);
+  const rawTemp = el('prof-temp').value.trim();
+  const parsedTemp = Number(rawTemp);
   return {
     id: appState.editingProfileId,
     name: el('prof-name').value.trim() || '未命名配置',
     baseUrl: el('prof-baseurl').value.trim(),
     apiKey: el('prof-apikey').value.trim(),
     model: el('prof-model').value.trim(),
-    maxTokens: Number(el('prof-maxtokens').value) || 4096,
-    temperature: Number(el('prof-temp').value) || 0.2,
+    maxTokens:
+      rawMaxTokens !== '' && Number.isFinite(parsedMaxTokens) && parsedMaxTokens > 0
+        ? Math.round(parsedMaxTokens)
+        : 4096,
+    temperature: rawTemp !== '' && Number.isFinite(parsedTemp) ? parsedTemp : 0.2,
     supportsVision: el('prof-vision').checked
   };
 }
@@ -731,6 +804,7 @@ async function consumePendingAction() {
     const action = data?.[STORAGE_KEYS.PENDING_ACTION];
     if (!action) return;
     await chrome.storage.session.remove([STORAGE_KEYS.PENDING_ACTION]);
+    if (!isPendingActionFresh(action)) return;
     await handleIncomingAction(action);
   } catch {
     // Ignore session storage unavailability
@@ -739,6 +813,20 @@ async function consumePendingAction() {
 
 async function handleIncomingAction(action) {
   if (!action || !action.type) return;
+
+  if (action.timestamp !== undefined) {
+    const dedupKey = `${action.type}:${action.timestamp}`;
+    if (appState.handledActionKeys.has(dedupKey)) return;
+    appState.handledActionKeys.add(dedupKey);
+    if (appState.handledActionKeys.size > 50) {
+      const oldest = appState.handledActionKeys.values().next().value;
+      appState.handledActionKeys.delete(oldest);
+    }
+  }
+
+  if (appState.isStreaming) {
+    stopStreaming();
+  }
 
   const isWeb = appState.settings?.solveEngine !== 'api';
 
@@ -1127,8 +1215,9 @@ async function init() {
     }, 1500);
   });
 
-  // Listen for live background events & pending actions
-  chrome.runtime.onMessage.addListener((msg) => {
+  // Listen for live background events & pending actions (trusted background sender only)
+  chrome.runtime.onMessage.addListener((msg, sender) => {
+    if (!sender || sender.id !== chrome.runtime.id || sender.tab) return;
     if (
       msg &&
       (msg.type === MESSAGE_TYPES.CONTEXT_MENU_ASK ||

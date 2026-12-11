@@ -2,6 +2,8 @@
   'use strict';
 
   const rootNs = (window.__COURSE_PILOT__ = window.__COURSE_PILOT__ || {});
+  if (rootNs.pickerInitialized) return;
+  rootNs.pickerInitialized = true;
 
   let active = false;
   let pickerOptions = { includeImages: false };

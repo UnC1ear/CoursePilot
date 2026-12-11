@@ -2,6 +2,8 @@
   'use strict';
 
   const rootNs = (window.__COURSE_PILOT__ = window.__COURSE_PILOT__ || {});
+  if (rootNs.domExtractInitialized) return;
+  rootNs.domExtractInitialized = true;
 
   const SKIP_TAGS = new Set([
     'SCRIPT',
@@ -135,9 +137,13 @@
     }
 
     if (el.tagName === 'MJX-CONTAINER' || (el.classList && el.classList.contains('MathJax'))) {
-      const texAttr = el.getAttribute('data-tex') || el.getAttribute('aria-label');
+      const texAttr = el.getAttribute('data-tex');
       if (texAttr && texAttr.trim()) {
         return `$${texAttr.trim()}$`;
+      }
+      const ariaLabel = el.getAttribute('aria-label');
+      if (ariaLabel && ariaLabel.trim()) {
+        return ariaLabel.trim();
       }
       const mml = el.querySelector('mjx-assistive-mml');
       if (mml && mml.textContent) {
@@ -169,47 +175,14 @@
     }
   }
 
-  function collectImages(rootEl, excludeSelector) {
-    const collected = [];
-    const seen = new Set();
-
-    function walkImages(node) {
-      if (!node || collected.length >= 5) return;
-      if (node.nodeType === Node.ELEMENT_NODE) {
-        if (!isElementVisible(node) || matchesExclude(node, excludeSelector)) return;
-        if (node.tagName === 'IMG') {
-          const rect = node.getBoundingClientRect();
-          if (rect.width >= 40 && rect.height >= 40) {
-            const src = node.currentSrc || node.src || '';
-            if (src && !seen.has(src)) {
-              seen.add(src);
-              const dataUrl = src.startsWith('data:image/') ? src : tryImageToDataUrl(node);
-              collected.push(dataUrl || { url: src });
-            }
-          }
-        }
-        const sr = getShadowRoot(node);
-        if (sr) {
-          walkImages(sr);
-        }
-      }
-      const children = node.childNodes || [];
-      for (let i = 0; i < children.length; i++) {
-        walkImages(children[i]);
-        if (collected.length >= 5) break;
-      }
-    }
-
-    walkImages(rootEl);
-    return collected;
-  }
-
   function extractFromElement(rootEl, options = {}) {
     if (!rootEl) return { text: '', images: [] };
     const excludeSelector = String(options.excludeSelector || '').trim();
     const includeImages = Boolean(options.includeImages);
     const isFullDocument = Boolean(options.isFullDocument);
     const parts = [];
+    const collectedImages = [];
+    const seenImages = new Set();
 
     function walk(node) {
       if (!node) return;
@@ -230,6 +203,15 @@
 
       if (node.nodeType === Node.ELEMENT_NODE) {
         const tag = node.tagName;
+        const localName = (node.localName || tag || '').toLowerCase();
+
+        // Extract MathJax v2 <script type="math/tex"> before SKIP_TAGS filters out SCRIPT
+        if (tag === 'SCRIPT' && /math\/tex/i.test(node.getAttribute('type') || '')) {
+          const tex = (node.textContent || '').trim();
+          if (tex) parts.push(` $${tex}$ `);
+          return;
+        }
+
         if (SKIP_TAGS.has(tag)) return;
         if (isFullDocument && FULL_DOC_SKIP_TAGS.has(tag)) return;
         if (node.id && node.id.startsWith('cp-')) return;
@@ -245,7 +227,7 @@
           return;
         }
 
-        if (tag === 'SVG') {
+        if (localName === 'svg') {
           const aria = node.getAttribute('aria-label');
           if (aria && aria.trim()) parts.push(` ${aria.trim()} `);
           return;
@@ -254,11 +236,6 @@
         const mathText = extractMathElement(node);
         if (mathText !== null) {
           parts.push(` ${mathText} `);
-          return;
-        }
-
-        if (tag === 'SCRIPT' && /math\/tex/i.test(node.getAttribute('type') || '')) {
-          parts.push(` $${(node.textContent || '').trim()}$ `);
           return;
         }
 
@@ -271,6 +248,17 @@
         if (tag === 'IMG') {
           const alt = (node.getAttribute('alt') || '').trim();
           if (alt) parts.push(` [图片:${alt}] `);
+          if (includeImages && collectedImages.length < 5) {
+            const rect = node.getBoundingClientRect();
+            if (rect.width >= 40 && rect.height >= 40) {
+              const src = node.currentSrc || node.src || '';
+              if (src && !seenImages.has(src)) {
+                seenImages.add(src);
+                const dataUrl = src.startsWith('data:image/') ? src : tryImageToDataUrl(node);
+                collectedImages.push(dataUrl || { url: src });
+              }
+            }
+          }
           return;
         }
 
@@ -316,8 +304,7 @@
     walk(rootEl);
 
     const text = normalizeText(parts.join(''));
-    const images = includeImages ? collectImages(rootEl, excludeSelector) : [];
-    return { text, images };
+    return { text, images: collectedImages };
   }
 
   const HEURISTIC_SELECTORS = [
